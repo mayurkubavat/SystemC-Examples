@@ -230,3 +230,11 @@ projects/
 cmake/                   CMake modules (FindSystemC)
 docs/plans/              Design and implementation documents
 ```
+
+
+## Companion Tutorial Series
+
+Step-by-step explanations for these modules, TLM-2.0 patterns, and UVM-SystemC testbenches are published on [Architecture & Design Verification](https://dvhandbook.blogspot.com/):
+
+- [SystemC Tutorial Series Hub (25 Parts)](https://dvhandbook.blogspot.com/p/systemc.html) — Foundations, RTL Patterns, TLM-2.0, and UVM-SystemC.
+- [Part 1: Modules, Ports & Signals](https://dvhandbook.blogspot.com/2026/03/1-systemc-tutorial-modules-ports-signals.html) — Starting point for the series.
