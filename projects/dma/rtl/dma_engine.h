@@ -78,11 +78,11 @@ SC_MODULE(dma_engine) {
   // only modifies `status` and `ctrl` when starting a new transfer,
   // and dma_fsm only reads them when entering S_IDLE → S_READ_REQ.
   // If the FSM misses the update by one cycle, it catches it the next.
-  uint32_t src_addr;
-  uint32_t dst_addr;
-  uint32_t xfer_len;
-  uint32_t ctrl;
-  uint32_t status;
+  uint32_t src_addr = 0;
+  uint32_t dst_addr = 0;
+  uint32_t xfer_len = 0;
+  uint32_t ctrl     = 0;
+  uint32_t status   = 0;
 
   // ---- FSM state encoding ----
   // The DMA transfers one word at a time in a 4-state loop:
@@ -100,13 +100,15 @@ SC_MODULE(dma_engine) {
     S_WRITE_RESP = 4   // Assert BREADY, wait for BVALID
   };
 
-  fsm_state_t state;
+  fsm_state_t state = S_IDLE;
 
   // ---- FSM working registers ----
-  uint32_t cur_src;          // Current source address (increments by 4 each word)
-  uint32_t cur_dst;          // Current destination address
-  uint16_t words_remaining;  // Countdown: 0 means transfer complete
-  uint32_t read_data_buf;    // Holds data between AXI read and AXI write
+  uint32_t cur_src         = 0;      // Current source address (increments by 4 each word)
+  uint32_t cur_dst         = 0;      // Current destination address
+  uint16_t words_remaining = 0;      // Countdown: 0 means transfer complete
+  uint32_t read_data_buf   = 0;      // Holds data between AXI read and AXI write
+  bool     aw_done         = false;  // Tracks independent AW channel handshake
+  bool     w_done          = false;  // Tracks independent W channel handshake
 
   // SC_CTOR — SystemC constructor macro. Registers process callbacks.
   //
@@ -210,6 +212,8 @@ SC_MODULE(dma_engine) {
       cur_dst         = 0;
       words_remaining = 0;
       read_data_buf   = 0;
+      aw_done         = false;
+      w_done          = false;
 
       ARADDR.write(0);
       ARVALID.write(false);
@@ -246,23 +250,22 @@ SC_MODULE(dma_engine) {
         break;
 
       case S_READ_REQ:
-        // Drive read address onto AR channel and assert ARVALID.
-        // We keep driving every cycle until the slave accepts (ARREADY=1).
-        // In sc_signal semantics, the write() takes effect NEXT delta cycle,
-        // so the slave sees ARVALID one delta after we write it.
-        ARADDR.write(cur_src);
-        ARVALID.write(true);
-
-        // AXI handshake: transfer occurs when VALID && READY on same edge
-        if (ARREADY.read()) {
+        // AXI4-Lite handshake occurs only when BOTH ARVALID and ARREADY are
+        // high on the same rising clock edge. Checking ARVALID && ARREADY
+        // ensures an idle-ready slave (ARREADY=1 before ARVALID) never drops
+        // the request before ARVALID is driven high.
+        if (ARVALID.read() && ARREADY.read()) {
           ARVALID.write(false);   // Address accepted — deassert
           RREADY.write(true);     // Tell slave we're ready for read data
           state = S_READ_RESP;
+        } else {
+          ARADDR.write(cur_src);
+          ARVALID.write(true);
         }
         break;
 
       case S_READ_RESP:
-        if (RVALID.read()) {
+        if (RVALID.read() && RREADY.read()) {
           read_data_buf = RDATA.read();
           RREADY.write(false);
 
@@ -278,26 +281,44 @@ SC_MODULE(dma_engine) {
         }
         break;
 
-      case S_WRITE_REQ:
-        // AXI4-Lite allows AW and W channels to handshake simultaneously.
-        // We assert both AWVALID and WVALID together and wait for both
-        // AWREADY and WREADY before proceeding.
-        AWADDR.write(cur_dst);
-        AWVALID.write(true);
-        WDATA.write(read_data_buf);  // Data we read in S_READ_RESP
-        WSTRB.write(0xF);            // All 4 byte lanes active
-        WVALID.write(true);
+      case S_WRITE_REQ: {
+        // AXI4-Lite allows AW and W to handshake either simultaneously or on
+        // separate cycles. Track each channel's VALID && READY handshake
+        // independently so idle-ready and staggered slaves both work cleanly.
+        bool aw_hs = AWVALID.read() && AWREADY.read();
+        bool w_hs  = WVALID.read()  && WREADY.read();
+        bool aw_next_done = aw_done || aw_hs;
+        bool w_next_done  = w_done  || w_hs;
 
-        if (AWREADY.read() && WREADY.read()) {
+        if (aw_next_done) {
           AWVALID.write(false);
+        } else {
+          AWADDR.write(cur_dst);
+          AWVALID.write(true);
+        }
+
+        if (w_next_done) {
           WVALID.write(false);
+        } else {
+          WDATA.write(read_data_buf);  // Data we read in S_READ_RESP
+          WSTRB.write(0xF);            // All 4 byte lanes active
+          WVALID.write(true);
+        }
+
+        if (aw_next_done && w_next_done) {
+          aw_done = false;
+          w_done  = false;
           BREADY.write(true);   // Ready to receive write response
           state = S_WRITE_RESP;
+        } else {
+          aw_done = aw_next_done;
+          w_done  = w_next_done;
         }
         break;
+      }
 
       case S_WRITE_RESP:
-        if (BVALID.read()) {
+        if (BVALID.read() && BREADY.read()) {
           BREADY.write(false);
 
           if (BRESP.read() != AXI_RESP_OKAY) {

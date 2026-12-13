@@ -93,21 +93,49 @@ module dma_engine (
   reg [31:0] cur_dst;
   reg [15:0] words_remaining;
   reg [31:0] read_data_buf;
+  reg        aw_done;
+  reg        w_done;
+
+  wire aw_hs        = AWVALID && AWREADY;
+  wire w_hs         = WVALID  && WREADY;
+  wire aw_next_done = aw_done || aw_hs;
+  wire w_next_done  = w_done  || w_hs;
 
   // -----------------------------------------------------------------------
-  // APB register read/write handler
+  // APB register handler and DMA transfer FSM (single sequential block so
+  // shared ctrl/status registers have a single driver)
   // -----------------------------------------------------------------------
   always @(posedge PCLK or negedge PRESETn) begin
     if (!PRESETn) begin
-      src_addr <= 32'h0;
-      dst_addr <= 32'h0;
-      xfer_len <= 32'h0;
-      ctrl     <= 32'h0;
-      status   <= 32'h0;
-      PRDATA   <= 32'h0;
-      PSLVERR  <= 1'b0;
-      // IRQ is driven exclusively by the FSM always block
+      src_addr        <= 32'h0;
+      dst_addr        <= 32'h0;
+      xfer_len        <= 32'h0;
+      ctrl            <= 32'h0;
+      status          <= STATUS_IDLE;
+      PRDATA          <= 32'h0;
+      PSLVERR         <= 1'b0;
+
+      state           <= S_IDLE;
+      cur_src         <= 32'h0;
+      cur_dst         <= 32'h0;
+      words_remaining <= 16'h0;
+      read_data_buf   <= 32'h0;
+      aw_done         <= 1'b0;
+      w_done          <= 1'b0;
+
+      ARADDR          <= 32'h0;
+      ARVALID         <= 1'b0;
+      RREADY          <= 1'b0;
+
+      AWADDR          <= 32'h0;
+      AWVALID         <= 1'b0;
+      WDATA           <= 32'h0;
+      WSTRB           <= 32'h0;
+      WVALID          <= 1'b0;
+      BREADY          <= 1'b0;
+      IRQ             <= 1'b0;
     end else begin
+      // ---- APB register read/write handler ----
       PSLVERR <= 1'b0;
 
       if (PSEL && PENABLE) begin
@@ -143,32 +171,8 @@ module dma_engine (
           endcase
         end
       end
-    end
-  end
 
-  // -----------------------------------------------------------------------
-  // DMA transfer FSM
-  // -----------------------------------------------------------------------
-  always @(posedge PCLK or negedge PRESETn) begin
-    if (!PRESETn) begin
-      state           <= S_IDLE;
-      cur_src         <= 32'h0;
-      cur_dst         <= 32'h0;
-      words_remaining <= 16'h0;
-      read_data_buf   <= 32'h0;
-
-      ARADDR  <= 32'h0;
-      ARVALID <= 1'b0;
-      RREADY  <= 1'b0;
-
-      AWADDR  <= 32'h0;
-      AWVALID <= 1'b0;
-      WDATA   <= 32'h0;
-      WSTRB   <= 32'h0;
-      WVALID  <= 1'b0;
-      BREADY  <= 1'b0;
-      IRQ     <= 1'b0;
-    end else begin
+      // ---- DMA transfer FSM ----
       case (state)
 
         S_IDLE: begin
@@ -191,18 +195,18 @@ module dma_engine (
         end
 
         S_READ_REQ: begin
-          ARADDR  <= cur_src;
-          ARVALID <= 1'b1;
-
-          if (ARREADY) begin
+          if (ARVALID && ARREADY) begin
             ARVALID <= 1'b0;
             RREADY  <= 1'b1;
             state   <= S_READ_RESP;
+          end else begin
+            ARADDR  <= cur_src;
+            ARVALID <= 1'b1;
           end
         end
 
         S_READ_RESP: begin
-          if (RVALID) begin
+          if (RVALID && RREADY) begin
             read_data_buf <= RDATA;
             RREADY        <= 1'b0;
 
@@ -219,22 +223,34 @@ module dma_engine (
         end
 
         S_WRITE_REQ: begin
-          AWADDR  <= cur_dst;
-          AWVALID <= 1'b1;
-          WDATA   <= read_data_buf;
-          WSTRB   <= 32'h0000_000F;
-          WVALID  <= 1'b1;
-
-          if (AWREADY && WREADY) begin
+          if (aw_next_done) begin
             AWVALID <= 1'b0;
-            WVALID  <= 1'b0;
+          end else begin
+            AWADDR  <= cur_dst;
+            AWVALID <= 1'b1;
+          end
+
+          if (w_next_done) begin
+            WVALID <= 1'b0;
+          end else begin
+            WDATA  <= read_data_buf;
+            WSTRB  <= 32'h0000_000F;
+            WVALID <= 1'b1;
+          end
+
+          if (aw_next_done && w_next_done) begin
+            aw_done <= 1'b0;
+            w_done  <= 1'b0;
             BREADY  <= 1'b1;
             state   <= S_WRITE_RESP;
+          end else begin
+            aw_done <= aw_next_done;
+            w_done  <= w_next_done;
           end
         end
 
         S_WRITE_RESP: begin
-          if (BVALID) begin
+          if (BVALID && BREADY) begin
             BREADY <= 1'b0;
 
             if (BRESP != RESP_OKAY) begin

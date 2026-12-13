@@ -38,7 +38,7 @@ SC_MODULE(apb_slave) {
   // Internal storage
   static const int NUM_REGS = 16;
   static const int ADDR_MAX = (NUM_REGS - 1) * 4;
-  uint32_t regs[NUM_REGS];
+  uint32_t regs[NUM_REGS]{};
 
   // SC_CTOR is shorthand for the module constructor.
   // SC_METHOD registers `transfer` as a method process (like always @).
